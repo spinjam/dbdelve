@@ -31,9 +31,9 @@ use ::mysql::{Conn, OptsBuilder, SslOpts, Value};
 use super::tunnel::{Tunnel, tunnelled};
 use super::{
     ApplyOutcome, ApplyStage, Catalog, Column, DbError, EditTarget, Engine, Fetch, GraphCancel,
-    Index, IndexKind, QueryResult, Reference, RowBuilder, RowMatch, Schema, SchemaGraph, Sending,
-    ServerConfig, Shown, Sizes, SslMode, StepKind, Stopped, Structure, VerifiedStep,
-    assemble_catalog, assemble_databases, assemble_foreign_keys, assemble_references,
+    Index, IndexKind, QueryResult, Reference, RoutineKind, RowBuilder, RowMatch, Schema,
+    SchemaGraph, Sending, ServerConfig, Shown, Sizes, SslMode, StepKind, Stopped, Structure,
+    VerifiedStep, assemble_catalog, assemble_databases, assemble_foreign_keys, assemble_references,
     assemble_schema_graph, assemble_sequences, assemble_sizes, assemble_structure, non_utf8_error,
     optional_cell, plain_error, required_cell,
 };
@@ -1746,7 +1746,8 @@ impl Connection {
         if self.engine != Engine::MariaDb {
             return Err(plain_error("MySQL has no sequences.".into()));
         }
-        self.show_create("SEQUENCE", schema, name)
+        self.show_create("SEQUENCE", schema, name, 1)?
+            .ok_or_else(|| no_definition(schema, name))
     }
 
     /// The whole read, the database listing a filter needs included, runs on a
@@ -1878,23 +1879,55 @@ impl Connection {
     /// `SHOW CREATE TABLE` answers for a view too, with its `CREATE VIEW` in
     /// the same second column.
     pub fn ddl(&self, schema: &str, relation: &str) -> Result<String, DbError> {
-        self.show_create("TABLE", schema, relation)
+        self.show_create("TABLE", schema, relation, 1)?
+            .ok_or_else(|| no_definition(schema, relation))
     }
 
-    /// `SHOW CREATE {what}` for `schema.name`, the statement being the second
-    /// column.
-    fn show_create(&self, what: &str, schema: &str, name: &str) -> Result<String, DbError> {
+    /// A routine's whole `CREATE` statement, where the catalog holds only its
+    /// body. The server answers for a routine whose definition it withholds,
+    /// with a NULL statement.
+    // ponytail: unused until the routine tab and Copy DDL read through it (#405).
+    #[cfg_attr(not(test), expect(dead_code))]
+    pub fn routine_ddl(
+        &self,
+        schema: &str,
+        name: &str,
+        kind: RoutineKind,
+    ) -> Result<String, DbError> {
+        let what = match kind {
+            RoutineKind::Function => "FUNCTION",
+            RoutineKind::Procedure => "PROCEDURE",
+        };
+        self.show_create(what, schema, name, 2)?.ok_or_else(|| {
+            plain_error(format!(
+                "The server does not show this user the definition of {schema}.{name}."
+            ))
+        })
+    }
+
+    /// `SHOW CREATE {what}` for `schema.name`. Which `column` holds the
+    /// statement depends on `what`: a routine's comes after its `sql_mode`.
+    fn show_create(
+        &self,
+        what: &str,
+        schema: &str,
+        name: &str,
+        column: usize,
+    ) -> Result<Option<String>, DbError> {
         let shown = self.internal_query(&format!(
             "SHOW CREATE {what} {}",
             self.engine.qualified(schema, name)
         ))?;
-        shown
+        Ok(shown
             .rows
             .first()
-            .and_then(|row| row.get(1))
-            .map(|definition| format!("{definition};"))
-            .ok_or_else(|| plain_error(format!("{schema}.{name} has no definition to show.")))
+            .and_then(|row| row.get(column))
+            .map(|definition| format!("{definition};")))
     }
+}
+
+fn no_definition(schema: &str, name: &str) -> DbError {
+    plain_error(format!("{schema}.{name} has no definition to show."))
 }
 
 /// One column as the server describes it: what it is called, what it is, and
@@ -2715,8 +2748,7 @@ fn describe(error: &::mysql::Error) -> String {
 mod tests {
     use super::*;
     use crate::db::{
-        ColumnDefinition, FetchedCell, ForeignKey, IndexKind, RelationKind, RoutineKind,
-        VerifiedStep,
+        ColumnDefinition, FetchedCell, ForeignKey, IndexKind, RelationKind, VerifiedStep,
     };
 
     /// A socket with a peer that accepts and never writes, as a blackholed
@@ -5879,6 +5911,74 @@ ORDER BY 1, 2
         );
     }
 
+    /// A procedure, because MySQL with its binary log on lets only a
+    /// privileged user create a function.
+    fn live_the_ddl_of_a_routine_is_the_whole_statement(engine: Engine) {
+        let connection = live(engine);
+        let drop = |connection: &Connection| {
+            connection
+                .query(
+                    "DROP PROCEDURE IF EXISTS dbdelve_routine_ddl_probe",
+                    Fetch::default(),
+                )
+                .expect("the probe procedure should drop");
+        };
+        drop(&connection);
+        connection
+            .query(
+                "CREATE PROCEDURE dbdelve_routine_ddl_probe(IN account_id BIGINT) \
+                 COMMENT 'probe' SELECT account_id",
+                Fetch::default(),
+            )
+            .expect("the probe procedure should be created");
+        let ddl = connection.routine_ddl(
+            "dbdelve_dev",
+            "dbdelve_routine_ddl_probe",
+            RoutineKind::Procedure,
+        );
+        drop(&connection);
+
+        let ddl = ddl.expect("the definition is read");
+        assert!(ddl.starts_with("CREATE DEFINER="), "{ddl}");
+        assert!(
+            ddl.contains("PROCEDURE `dbdelve_routine_ddl_probe`(IN account_id BIGINT)"),
+            "{ddl}"
+        );
+        assert!(ddl.contains("COMMENT 'probe'"), "{ddl}");
+        assert!(ddl.ends_with("SELECT account_id;"), "{ddl}");
+    }
+
+    #[test]
+    #[ignore = "requires the compose databases"]
+    fn live_mariadb_shows_a_functions_create_statement() {
+        let ddl = live(Engine::MariaDb)
+            .routine_ddl("dbdelve_dev", "account_label", RoutineKind::Function)
+            .expect("the definition is read");
+        assert!(ddl.starts_with("CREATE DEFINER="), "{ddl}");
+        assert!(ddl.contains("FUNCTION `account_label`("), "{ddl}");
+        assert!(ddl.ends_with("END;"), "{ddl}");
+    }
+
+    /// The seed's routines are root's, and MySQL shows the development user
+    /// that they exist but not what they say.
+    #[test]
+    #[ignore = "requires the compose databases"]
+    fn live_mysql_says_when_a_routines_definition_is_withheld() {
+        let connection = live(Engine::MySql);
+        for (name, kind) in [
+            ("account_label", RoutineKind::Function),
+            ("deactivate_account", RoutineKind::Procedure),
+        ] {
+            let error = connection
+                .routine_ddl("dbdelve_dev", name, kind)
+                .expect_err("the server withholds the definition");
+            assert_eq!(
+                error.message,
+                format!("The server does not show this user the definition of dbdelve_dev.{name}.")
+            );
+        }
+    }
+
     /// A one-step verified `UPDATE` through the server's own session, on a row
     /// of `conformance` of this test's alone.
     fn live_a_same_value_update_counts_its_matched_row_in_any_server_language(engine: Engine) {
@@ -6496,6 +6596,7 @@ ORDER BY 1, 2
         live_a_table_referencing_nothing_reports_no_foreign_keys,
         live_the_rendered_foreign_key_ddl_survives_beside_the_structured_form,
         live_the_ddl_of_a_table_and_a_view_is_the_servers_own,
+        live_the_ddl_of_a_routine_is_the_whole_statement,
         live_a_schema_graph_reads_the_seeds_keys_back,
         live_a_unique_index_on_a_prefix_makes_its_column_unique,
         live_a_cancel_on_its_own_connection_stops_a_catalog_statement,
